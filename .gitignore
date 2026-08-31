@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+data/*.sqlite3
+data/*.sqlite3-wal
+data/*.sqlite3-shm
+data/memory.sqlite3
+data/memory.sqlite3-wal
+data/memory.sqlite3-shm
+data/usage.sqlite3
+data/usage.sqlite3-wal
+data/usage.sqlite3-shm
+data/maintenance_state.json
+data/updater/
+logs/
+*.log

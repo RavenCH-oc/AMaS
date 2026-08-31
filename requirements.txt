@@ -1,0 +1,7 @@
+discord.py
+python-dotenv
+tzdata
+openai
+httpx
+beautifulsoup4>=4.12,<5
+google-genai>=2.18.1,<3

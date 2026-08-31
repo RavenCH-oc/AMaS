@@ -1,0 +1,32 @@
+{
+  "_public_snapshot_note": "Synthetic configuration documentation. Supply local values through untracked environment variables and local configuration.",
+  "config_schema_version": 1,
+  "persona": {
+    "creator_user_id": 1,
+    "canonical_name": "ExampleUser",
+    "identity_responses": {
+      "protected_model_identity": "ExampleUser is a configurable assistant."
+    }
+  },
+  "routing": {
+    "text_provider": "example-text-provider",
+    "image_provider": "example-image-provider"
+  },
+  "search": {
+    "image_research": {
+      "reverse_image_search": {
+        "provider": "example-reverse-image-provider"
+      }
+    },
+    "text_search": {
+      "lyrics": {
+        "secondary_provider": "example-lyrics-provider"
+      }
+    }
+  },
+  "providers": {
+    "example": {
+      "api_key_environment_variable": "AMAS_EXAMPLE_API_KEY"
+    }
+  }
+}
