@@ -28,10 +28,6 @@ from services.prompt_builder import (
 )
 from services.token_estimator import ConservativeTokenEstimator
 from services.usage.sqlite_usage_repository import SQLiteUsageRepository, UsageRepositoryError
-from services.updater.file_repository import FileUpdateStateRepository
-from services.updater.service import UpdateStagingService
-from services.updater.file_application_repository import FileUpdateApplicationRepository
-from services.updater.models import UpdateError
 
 
 logger = logging.getLogger(__name__)
@@ -73,34 +69,6 @@ class StartupValidator:
             "Maintenance state validated active=%s revision=%d.",
             maintenance_state.active,
             maintenance_state.revision,
-        )
-        try:
-            application_repository = FileUpdateApplicationRepository(
-                settings.updater.workspace_path / "application"
-            )
-            update_state = UpdateStagingService(
-                settings=settings.updater,
-                project_root=Path(__file__).resolve().parents[2],
-                repository=FileUpdateStateRepository(settings.updater.workspace_path / "state.json"),
-                application_repository=application_repository,
-            ).validate_startup()
-        except (UpdateError, OSError, ValueError) as error:
-            raise StartupValidationError("Updater state validation failed.") from error
-        logger.info(
-            "update_stage_status=%s update_stage_revision=%d.",
-            update_state.status.value,
-            update_state.revision,
-        )
-        try:
-            application_journal = FileUpdateApplicationRepository(
-                settings.updater.workspace_path / "application"
-            ).load_journal()
-        except Exception as error:
-            raise StartupValidationError("Updater application journal validation failed.") from error
-        logger.info(
-            "update_application_status=%s update_application_revision=%d.",
-            application_journal.status.value,
-            application_journal.revision,
         )
         if (
             settings.persona.enabled

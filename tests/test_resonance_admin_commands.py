@@ -37,9 +37,6 @@ from services.persona.sqlite_resonance_repository import SQLiteResonanceReposito
 from services.maintenance.file_repository import FileMaintenanceStateRepository
 from services.maintenance.guard import MaintenanceRequestGuard
 from services.maintenance.service import MaintenanceModeService
-from services.updater.file_application_repository import FileUpdateApplicationRepository
-from services.updater.maintenance_interlock import UpdateMaintenanceInterlock
-from services.updater.operation_coordinator import UpdateOperationCoordinator
 
 
 class _Response:
@@ -205,7 +202,7 @@ class ResonanceAdminCommandTests(unittest.IsolatedAsyncioTestCase):
             }.issubset(children)
         )
         self.assertTrue(
-            {"update-upload", "update-status", "update-discard"}.issubset(children)
+            {"update-upload", "update-status", "update-discard"}.isdisjoint(children)
         )
 
     async def test_show_missing_profile_is_ephemeral_and_does_not_create_state(self) -> None:
@@ -371,12 +368,6 @@ class ResonanceAdminCommandTests(unittest.IsolatedAsyncioTestCase):
         self.main.bot.admin_maintenance_handler = AdminMaintenanceHandler(
             self.maintenance_service,
             creator_user_id=999,
-            update_interlock=UpdateMaintenanceInterlock(
-                UpdateOperationCoordinator(),
-                FileUpdateApplicationRepository(
-                    Path(self._temporary_directory.name) / "application"
-                ),
-            ),
         )
         interaction = _Interaction()
         await self.main.maintenance_on.callback(interaction)

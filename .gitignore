@@ -12,6 +12,8 @@ data/usage.sqlite3
 data/usage.sqlite3-wal
 data/usage.sqlite3-shm
 data/maintenance_state.json
+data/status_announcement_state.json
+data/user_help_announcement_state.json
 data/updater/
 logs/
 *.log

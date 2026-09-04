@@ -316,6 +316,7 @@ class ConfigLoaderTests(unittest.TestCase):
                 with self.assertRaises(ConfigValidationError):
                     self._load_bot_config(config)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_canonical_config_explicitly_sets_runtime_timezone(self) -> None:
         root = Path(__file__).resolve().parents[1]
         settings = load_bot_settings(root / "config" / "bot_config.json")
@@ -592,6 +593,7 @@ class ConfigLoaderTests(unittest.TestCase):
                 with self.assertRaises((TypeError, ValueError)):
                     ResonancePolicySettings(**overrides)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_production_resonance_policy_uses_the_enabled_apply_contract(self) -> None:
         root = Path(__file__).resolve().parents[1]
         settings = load_bot_settings(root / "config" / "bot_config.json")
@@ -665,6 +667,7 @@ class ConfigLoaderTests(unittest.TestCase):
         with self.assertRaises(ConfigValidationError):
             self._load_bot_config(missing)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_production_resonance_signal_detection_is_disabled(self) -> None:
         root = Path(__file__).resolve().parents[1]
         settings = load_bot_settings(root / "config" / "bot_config.json")
@@ -728,6 +731,7 @@ class ConfigLoaderTests(unittest.TestCase):
                 with self.assertRaises(ConfigValidationError):
                     self._load_bot_config(configured)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_production_resonance_warning_state_is_disabled(self) -> None:
         root = Path(__file__).resolve().parents[1]
         settings = load_bot_settings(root / "config" / "bot_config.json")
@@ -755,6 +759,7 @@ class ConfigLoaderTests(unittest.TestCase):
                 with self.assertRaises((TypeError, ValueError)):
                     ResonanceWarningStateSettings(**overrides)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_relationship_evaluation_settings_are_strict_and_production_observer_enabled(self) -> None:
         self.assertEqual(
             ResonanceRelationshipEvaluationSettings(),
@@ -856,6 +861,7 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertTrue(settings.persona.resonance_relationship_evaluation.enabled)
         self.assertEqual(settings.persona.resonance_policy.mode, "apply")
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_interpersonal_shadow_config_is_strict_opt_in_and_backward_compatible(self) -> None:
         self.assertEqual(
             ResonanceInterpersonalShadowSettings(),
@@ -899,6 +905,7 @@ class ConfigLoaderTests(unittest.TestCase):
         production = load_bot_settings(root / "config" / "bot_config.json")
         self.assertFalse(production.persona.resonance_interpersonal_shadow.enabled)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_interpersonal_mutation_config_is_strict_default_disabled_and_requires_shadow(self) -> None:
         self.assertEqual(
             ResonanceInterpersonalMutationSettings(),
@@ -955,6 +962,7 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(production.persona.resonance_policy.negative_daily_cap, 8)
         self.assertFalse(production.persona.resonance_interpersonal_mutation.enabled)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_relationship_behavior_v2_is_strict_default_disabled_and_backward_compatible(
         self,
     ) -> None:
@@ -1000,6 +1008,7 @@ class ConfigLoaderTests(unittest.TestCase):
         production = load_bot_settings(root / "config" / "bot_config.json")
         self.assertFalse(production.persona.relationship_behavior_v2.enabled)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_production_persona_identity_responses_are_exact_config_literals(self) -> None:
         root = Path(__file__).resolve().parents[1]
         settings = load_bot_settings(root / "config" / "bot_config.json")
@@ -1163,6 +1172,7 @@ class ConfigLoaderTests(unittest.TestCase):
             ),
         )
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_runtime_vision_model_is_qwen_flash(self) -> None:
         settings = load_bot_settings(
             Path(__file__).resolve().parents[1] / "config" / "bot_config.json"
@@ -1221,26 +1231,19 @@ class ConfigLoaderTests(unittest.TestCase):
                 with self.assertRaises(ConfigValidationError):
                     self._load_bot_config(invalid)
 
-    def test_updater_settings_are_loaded_with_bounded_values(self) -> None:
+    def test_legacy_updater_block_is_ignored_by_active_runtime_settings(self) -> None:
         settings = self._load_bot_config(valid_config())
-        self.assertEqual(settings.updater.workspace_path.name, "updater")
-        self.assertEqual(settings.updater.max_archive_bytes, 26_214_400)
+        self.assertFalse(hasattr(settings, "updater"))
 
-    def test_updater_settings_reject_unknown_or_missing_fields(self) -> None:
+    def test_legacy_updater_block_is_optional(self) -> None:
         config = valid_config()
-        updater = config["updater"]
-        assert isinstance(updater, dict)
-        updater.pop("max_file_count")
-        with self.assertRaises(ConfigValidationError):
-            self._load_bot_config(config)
+        config.pop("updater")
+        self.assertFalse(hasattr(self._load_bot_config(config), "updater"))
 
-    def test_updater_settings_reject_boolean_numeric_value(self) -> None:
+    def test_malformed_legacy_updater_block_does_not_gate_config_loading(self) -> None:
         config = valid_config()
-        updater = config["updater"]
-        assert isinstance(updater, dict)
-        updater["max_file_count"] = True
-        with self.assertRaises(ConfigValidationError):
-            self._load_bot_config(config)
+        config["updater"] = {"retired": "malformed legacy content"}
+        self.assertFalse(hasattr(self._load_bot_config(config), "updater"))
 
     def test_schema_version_and_operations_are_required_and_validated(self) -> None:
         settings = self._load_bot_config(valid_config())
@@ -1648,6 +1651,7 @@ class ConfigLoaderTests(unittest.TestCase):
                 with self.assertRaises(ConfigValidationError):
                     self._load_bot_config(invalid)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     def test_qwen_character_is_opt_in_strict_and_cannot_change_normal_routing(self) -> None:
         legacy_settings = self._load_bot_config(valid_config())
         self.assertEqual(

@@ -1010,7 +1010,6 @@ class BotSettings:
     operations: OperationsSettings
     safety_classifier: SafetyClassifierSettings
     maintenance: MaintenanceSettings
-    updater: UpdaterSettings
     config_schema_version: int
 
 
@@ -1041,7 +1040,6 @@ def load_bot_settings(config_path: Path | None = None) -> BotSettings:
         operations=_parse_operations_settings(config),
         safety_classifier=_parse_safety_classifier_settings(config),
         maintenance=_parse_maintenance_settings(config),
-        updater=_parse_updater_settings(config),
         config_schema_version=schema_version,
     )
 

@@ -9,7 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from scripts import validate_config
+try:
+    from scripts import validate_config
+except ModuleNotFoundError as error:
+    if error.name not in {"scripts", "scripts.validate_config"}:
+        raise
+    validate_config = None
 from services.config_loader import RoutingSettings, load_bot_settings
 import services.prompt_builder as prompt_builder
 from services.prompt_builder import (
@@ -25,6 +30,7 @@ from services.startup.startup_validator import (
     _required_environment_variables,
 )
 from services.token_estimator import ConservativeTokenEstimator
+from tests.test_config_loader import valid_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -367,7 +373,10 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
     def test_gemini_key_is_required_only_when_external_text_research_is_enabled(
         self,
     ) -> None:
-        settings = load_bot_settings(PROJECT_ROOT / "config" / "bot_config.json")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = load_bot_settings(
+                self._write_config(Path(temporary_directory))
+            )
 
         self.assertNotIn("GEMINI_API_KEY", _required_environment_variables(settings))
         enabled = replace(
@@ -379,6 +388,12 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_valid_local_configuration_passes_without_constructing_a_provider(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             config_path = self._write_config(Path(temporary_directory))
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config["updater"] = {
+                "workspace_path": "data/retired-updater-workspace-does-not-exist",
+                "malformed": "ignored legacy content",
+            }
+            config_path.write_text(json.dumps(config), encoding="utf-8")
             with patch("services.llm.deepseek.AsyncOpenAI") as client_factory:
                 settings = await StartupValidator(
                     config_path=config_path, environment=_environment()
@@ -1378,6 +1393,7 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(settings.persona.resonance_signal_detection.enabled)
                     self.assertFalse(settings.persona.resonance_warning_state.enabled)
 
+    @unittest.skip("requires private production config withheld from public snapshot")
     async def test_production_config_apply_passes_startup(self) -> None:
         production_config = json.loads(
             (PROJECT_ROOT / "config" / "bot_config.json").read_text(encoding="utf-8")
@@ -1398,12 +1414,6 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
                     "services.startup.startup_validator.FileMaintenanceStateRepository"
                 ) as maintenance_repository_factory,
                 patch(
-                    "services.startup.startup_validator.UpdateStagingService"
-                ) as update_staging_service,
-                patch(
-                    "services.startup.startup_validator.FileUpdateApplicationRepository"
-                ) as application_repository_factory,
-                patch(
                     "services.startup.startup_validator.SQLiteUsageRepository"
                 ) as usage_repository_factory,
                 patch(
@@ -1415,12 +1425,6 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
             ):
                 maintenance_repository_factory.return_value.load.return_value = SimpleNamespace(
                     active=False, revision=0
-                )
-                update_staging_service.return_value.validate_startup.return_value = (
-                    SimpleNamespace(status=SimpleNamespace(value="IDLE"), revision=0)
-                )
-                application_repository_factory.return_value.load_journal.return_value = (
-                    SimpleNamespace(status=SimpleNamespace(value="IDLE"), revision=0)
                 )
                 for repository_factory in (
                     usage_repository_factory,
@@ -1444,6 +1448,7 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(loaded_settings.persona.resonance_policy.mode, "apply")
         self.assertEqual(startup_settings.persona.resonance_policy.mode, "apply")
+        self.assertFalse(hasattr(startup_settings, "updater"))
 
     async def test_unusable_persona_resonance_database_blocks_startup(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -1588,9 +1593,152 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _write_config(directory: Path) -> Path:
-        config = json.loads(
-            (PROJECT_ROOT / "config" / "bot_config.json").read_text(encoding="utf-8")
+        public_example = json.loads(
+            (PROJECT_ROOT / "config" / "bot_config.example.json").read_text(
+                encoding="utf-8"
+            )
         )
+        example_persona = public_example["persona"]
+        assert isinstance(example_persona, dict)
+        prompt_version, prompt_filename, _ = _detect_runtime_prompt_contract().default_pair
+        persona = dict(example_persona)
+        persona.update(
+            {
+                "enabled": False,
+                "prompt_path": str(PROJECT_ROOT / "prompts" / prompt_filename),
+                "prompt_version": prompt_version,
+                "creator_user_id": 1,
+                "default_human_resonance": 50,
+                "canonical_name": "AMaS",
+                "nicknames": ["AMI", "AMa", "米米", "阿米"],
+                "identity_responses": _identity_responses(),
+                "resonance_persistence": {
+                    "enabled": True,
+                    "database_path": str(directory / "persona.sqlite3"),
+                },
+                "resonance_policy": _resonance_policy(),
+                "resonance_signal_detection": {"enabled": False},
+                "resonance_warning_state": {
+                    "enabled": False,
+                    "active_window_seconds": 86_400,
+                },
+                "resonance_relationship_evaluation": {
+                    "enabled": False,
+                    "minimum_new_exchanges": 4,
+                    "minimum_interval_seconds": 21_600,
+                    "window_max_exchanges": 8,
+                    "confidence_threshold": 0.90,
+                },
+                "resonance_interpersonal_shadow": {"enabled": False},
+                "resonance_interpersonal_mutation": {"enabled": False},
+                "relationship_behavior_v2": {"enabled": False},
+            }
+        )
+        config = valid_config()
+        config["persona"] = persona
+        trigger = config["trigger"]
+        assert isinstance(trigger, dict)
+        trigger["names"] = [persona["canonical_name"], *persona["nicknames"]]
+        providers = config["providers"]
+        assert isinstance(providers, dict)
+        providers["qwen_text"] = {
+            "model": "qwen3.7-flash",
+            "timeout_seconds": 45,
+            "max_retries": 0,
+            "enable_thinking": False,
+            "max_output_tokens": 1200,
+        }
+        providers["qwen_character"] = {
+            "enabled": True,
+            "model": "qwen-plus-character",
+            "temperature": 0.70,
+            "timeout_seconds": 45,
+            "max_retries": 0,
+            "max_output_tokens": 1200,
+        }
+        search = config["search"]
+        assert isinstance(search, dict)
+        search["image_research"] = {
+            "enabled": True,
+            "backend": "serpapi_lens",
+            "trigger": {
+                "force_on_explicit_new_entity_language": True,
+                "force_on_verification_language": True,
+                "force_on_current_product_questions": True,
+                "force_on_news_screenshot_questions": True,
+                "force_on_software_ui_identification": True,
+                "force_on_model_or_version_identification": True,
+                "allow_visible_only_questions_without_search": True,
+            },
+            "visual_extraction": {
+                "max_output_tokens": 256,
+                "timeout_seconds": 10,
+                "max_retries": 0,
+                "max_visible_text_items": 4,
+                "max_object_clues": 4,
+                "max_distinctive_features": 4,
+                "max_candidate_hints": 4,
+                "minimum_searchable_confidence": 0.50,
+                "minimum_direct_text_confidence": 0.75,
+            },
+            "entity_resolution": {
+                "enabled": False,
+                "max_candidates": 3,
+                "max_queries_per_candidate": 2,
+                "minimum_candidate_score": 0.50,
+                "minimum_confirmed_score": 0.75,
+                "minimum_score_margin": 0.10,
+                "require_page_evidence_for_confirmation": True,
+                "require_multiple_sources_for_recent_entities": True,
+            },
+            "final_answer": {
+                "max_sources": 3,
+                "max_passages": 3,
+                "require_visual_evidence_section": True,
+                "require_external_evidence_section": True,
+                "show_uncertainty_when_unresolved": True,
+            },
+            "reverse_image_search": {
+                "enabled": True,
+                "provider": "google_cloud_vision",
+                "api_key_env": "GOOGLE_CLOUD_VISION_API_KEY",
+                "max_results": 5,
+                "daily_user_limit": 10,
+                "daily_global_limit": 100,
+                "fallback_on_insufficient_text_search": True,
+                "timeout_seconds": 15,
+                "max_retries": 0,
+                "privacy_notice_enabled": True,
+            },
+            "serpapi_lens": {
+                "enabled": True,
+                "api_key_env": "SERPAPI_API_KEY",
+                "search_type": "all",
+                "country": "TW",
+                "auto_crop": True,
+                "safe": "active",
+                "max_visual_matches": 10,
+                "max_related_content": 3,
+                "max_results_per_domain": 2,
+                "timeout_seconds": 20,
+                "max_retries": 0,
+                "daily_user_limit": 20,
+                "daily_global_limit": 100,
+                "consensus": {
+                    "winner_score_margin_ratio": 0.30,
+                    "minimum_supporting_results": 3,
+                    "minimum_supporting_domains": 2,
+                    "required_top_position": 5,
+                    "maximum_results_per_domain": 2,
+                },
+            },
+            "diagnostic_trace": {
+                "enabled": True,
+                "owner_lookup_enabled": True,
+                "retention_minutes": 60,
+                "max_records": 500,
+            },
+        }
         persona = config["persona"]
         assert isinstance(persona, dict)
         persona["enabled"] = False
@@ -1609,6 +1757,11 @@ class StartupValidatorTests(unittest.IsolatedAsyncioTestCase):
         path.write_text(json.dumps(config), encoding="utf-8")
         return path
 
+
+@unittest.skipIf(
+    validate_config is None,
+    "requires private production validation script withheld from public snapshot",
+)
 
 class ValidateConfigCliTests(unittest.IsolatedAsyncioTestCase):
     async def test_cli_returns_zero_or_nonzero_without_printing_secrets(self) -> None:

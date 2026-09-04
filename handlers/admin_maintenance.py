@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 
 from services.maintenance.models import MaintenanceTransitionStatus
 from services.maintenance.service import MaintenanceModeService
-from services.updater.maintenance_interlock import UpdateMaintenanceInterlock
 
 
 class MaintenanceAdminAuthorizationError(PermissionError):
@@ -19,13 +18,9 @@ class AdminMaintenanceHandler:
         service: MaintenanceModeService,
         *,
         creator_user_id: int | None,
-        update_interlock: UpdateMaintenanceInterlock,
     ) -> None:
-        if not isinstance(update_interlock, UpdateMaintenanceInterlock):
-            raise TypeError("An update maintenance interlock is required.")
         self._service = service
         self._creator_user_id = creator_user_id
-        self._update_interlock = update_interlock
 
     def is_configured_creator(self, actor_user_id: str) -> bool:
         return self._creator_user_id is not None and actor_user_id == str(self._creator_user_id)
@@ -41,18 +36,10 @@ class AdminMaintenanceHandler:
         return self._service.enable(actor_user_id=actor_user_id, changed_at_utc=datetime.now(timezone.utc))
 
     def disable(self, actor_user_id: str):
-        raise RuntimeError(
-            "Use disable_maintenance() so the updater interlock is held atomically."
-        )
-
-    async def disable_maintenance(self, actor_user_id: str):
-        """Async maintenance-off route with an atomic updater interlock."""
         self._require_creator(actor_user_id)
-        changed_at_utc = datetime.now(timezone.utc)
-        return await self._update_interlock.disable_maintenance(
-            service=self._service,
+        return self._service.disable(
             actor_user_id=actor_user_id,
-            changed_at_utc=changed_at_utc,
+            changed_at_utc=datetime.now(timezone.utc),
         )
 
     def status(self, actor_user_id: str):

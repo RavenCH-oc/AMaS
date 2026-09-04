@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Mapping
-from datetime import datetime, timezone
 import hashlib
 import inspect
 from io import BytesIO
@@ -32,15 +31,11 @@ from handlers.admin_context_export import (
 )
 from handlers.admin_memory import AdminMemoryHandler
 from handlers.admin_maintenance import AdminMaintenanceHandler
+from handlers.admin_public_status import AdminPublicStatusHandler
+from handlers.admin_status import AdminStatusHandler
+from handlers.admin_user_help import AdminUserHelpHandler
 from handlers.admin_chat_mode import AdminChatModeHandler
 from handlers.admin_resonance_freeze import AdminResonanceFreezeHandler
-from handlers.admin_update import (
-    AdminUpdateHandler,
-    UpdateAdminAuthorizationError,
-    format_update_result,
-    format_update_status_with_diagnostic,
-    format_update_application_status,
-)
 from handlers.admin_resonance import AdminResonanceHandler
 from handlers.resonance import PublicResonanceHandler
 from handlers.admin_search import AdminSearchHandler
@@ -69,6 +64,11 @@ from handlers.message_chat import MessageChatHandler
 from handlers.safe_message_dispatch import dispatch_natural_message_safely
 from handlers.search import SearchHandler
 from services.admin_access import AdminAccessControl
+from services.admin_help import (
+    CATEGORY_LABELS,
+    CATEGORY_ORDER,
+    render_admin_help_messages,
+)
 from services.application.lifecycle import (
     ApplicationLifecycle,
     ApplicationState,
@@ -97,25 +97,28 @@ from services.memory.persistence_service import (
 )
 from services.memory.sqlite_memory_repository import SQLiteMemoryRepository
 from services.maintenance.file_repository import FileMaintenanceStateRepository
-from services.maintenance.guard import MaintenanceModeRequiredError, MaintenanceRequestGuard
+from services.maintenance.guard import MaintenanceRequestGuard
 from services.maintenance.models import MaintenanceTransitionStatus
 from services.maintenance.service import MaintenanceModeService
-from services.updater.file_repository import FileUpdateStateRepository
-from services.updater.service import UpdateStagingService
-from services.updater.application_service import UpdateApplicationService
-from services.updater.file_application_repository import FileUpdateApplicationRepository
-from services.updater.maintenance_interlock import UpdateMaintenanceInterlock
-from services.updater.operation_coordinator import UpdateOperationCoordinator
-from services.updater.boot_confirmation import UpdateBootConfirmationService
-from services.updater.restart_coordinator import GracefulRestartCoordinator
-from scripts.amas_launcher_protocol import LauncherProtocolRepository
-from scripts.amas_launcher_protocol import LauncherRestartReason
-from services.updater.models import (
-    UpdateAlreadyReadyError,
-    UpdateError,
-    UpdateApplicationFailureCode,
-    UpdateApplicationStatus,
-    UpdateOperationInProgressError,
+from services.admin_status.projection import AdminStatusProjectionService
+from services.admin_status.renderer import AdminStatusRenderer
+from services.public_status.announcement_service import StatusAnnouncementService, StatusPublishOutcome
+from services.public_status.announcement_state import FileStatusAnnouncementStateRepository
+from services.public_status.projection import (
+    PublicStatusCapabilities,
+    PublicStatusProjectionService,
+)
+from services.public_status.renderer import PublicStatusRenderer
+from services.user_help.announcement_service import (
+    UserHelpAnnouncementService,
+    UserHelpPublishOutcome,
+)
+from services.user_help.announcement_state import FileUserHelpAnnouncementStateRepository
+from services.user_help.metadata import UserHelpTopic
+from services.user_help.renderer import (
+    USER_HELP_TOPIC_LABELS,
+    USER_HELP_TOPIC_ORDER,
+    render_user_help_messages,
 )
 from services.ambient_context_formatter import AmbientContextFormatter
 from services.conversation_formatter import ConversationFormatter
@@ -321,8 +324,9 @@ class DiscordBot(discord.Client):
         self.admin_observability_handler: AdminObservabilityHandler | None = None
         self.admin_memory_handler: AdminMemoryHandler | None = None
         self.admin_maintenance_handler: AdminMaintenanceHandler | None = None
-        self.admin_update_handler: AdminUpdateHandler | None = None
-        self.update_application_service: UpdateApplicationService | None = None
+        self.admin_public_status_handler: AdminPublicStatusHandler | None = None
+        self.admin_status_handler: AdminStatusHandler | None = None
+        self.admin_user_help_handler: AdminUserHelpHandler | None = None
         self.admin_gpt_handler: AdminGPTHandler | None = None
         self.admin_search_handler: AdminSearchHandler | None = None
         self.admin_image_trace_handler: AdminImageTraceHandler | None = None
@@ -351,9 +355,6 @@ class DiscordBot(discord.Client):
         self.resonance_freeze_service: ResonanceFreezeService | None = None
         self.maintenance_service: MaintenanceModeService | None = None
         self.maintenance_guard: MaintenanceRequestGuard | None = None
-        self.restart_coordinator: GracefulRestartCoordinator | None = None
-        self.boot_confirmation_service: UpdateBootConfirmationService | None = None
-        self.process_exit_code = 0
 
     async def validate_startup(self) -> BotSettings:
         """Run local validation before ``Client.start`` can contact Discord."""
@@ -382,59 +383,6 @@ class DiscordBot(discord.Client):
         self.maintenance_service = maintenance_service
         self.maintenance_guard = MaintenanceRequestGuard(
             maintenance_service, settings.maintenance.public_message
-        )
-        update_coordinator = UpdateOperationCoordinator()
-        update_application_repository = FileUpdateApplicationRepository(
-            settings.updater.workspace_path / "application"
-        )
-        self.update_maintenance_interlock = UpdateMaintenanceInterlock(
-            update_coordinator, update_application_repository
-        )
-        update_service = UpdateStagingService(
-            settings=settings.updater,
-            project_root=PROJECT_ROOT,
-            repository=FileUpdateStateRepository(settings.updater.workspace_path / "state.json"),
-            coordinator=update_coordinator,
-            application_repository=update_application_repository,
-        )
-        application_service = UpdateApplicationService(
-            project_root=PROJECT_ROOT,
-            settings=settings.updater,
-            staging_service=update_service,
-            repository=update_application_repository,
-            maintenance_guard=self.maintenance_guard,
-            coordinator=update_coordinator,
-        )
-        self.update_application_service = application_service
-        # Direct ``python main.py`` is intentionally not allowed to consume a
-        # pending verification journal.  Only the stable launcher owns the
-        # APPLIED/ROLLED_BACK child lifecycle and can perform bounded recovery.
-        if os.environ.get("AMAS_LAUNCHER_MANAGED") != "1":
-            if application_service.get_status().status is not UpdateApplicationStatus.EMPTY:
-                raise RuntimeError(
-                    "A stable launcher is required for updater recovery."
-                )
-        await application_service.recover_incomplete_operation()
-        launcher_protocol = LauncherProtocolRepository(
-            settings.updater.workspace_path / "launcher"
-        )
-        self.restart_coordinator = GracefulRestartCoordinator(
-            launcher_protocol,
-            close_callback=self._close_for_graceful_restart,
-        )
-        self.boot_confirmation_service = UpdateBootConfirmationService(
-            application_service=application_service,
-            protocol_repository=launcher_protocol,
-            staging_service=update_service,
-            maintenance_interlock=self.update_maintenance_interlock,
-            maintenance_service=maintenance_service,
-            actor_user_id=str(settings.persona.creator_user_id),
-        )
-        self.admin_update_handler = AdminUpdateHandler(
-            update_service,
-            creator_user_id=settings.persona.creator_user_id,
-            maintenance_guard=self.maintenance_guard,
-            application_service=application_service,
         )
         maintenance_state = maintenance_service.get_state()
         logger.info(
@@ -1205,6 +1153,43 @@ class DiscordBot(discord.Client):
         )
         self.allow_slash_ask_in_admin = settings.trigger.allow_slash_ask_in_admin
         self.admin_guard = AdminCommandGuard(AdminAccessControl(settings.admin))
+        public_status_projection = PublicStatusProjectionService(
+            health_registry,
+            maintenance_service,
+            PublicStatusCapabilities(
+                natural_invocation_enabled=bool(settings.trigger.names),
+                reply_to_bot_enabled=settings.trigger.allow_reply_to_bot,
+                image_intake_enabled=settings.images.enabled,
+                quota_command_enabled=True,
+            ),
+        )
+        self.admin_public_status_handler = AdminPublicStatusHandler(
+            StatusAnnouncementService(
+                public_status_projection,
+                PublicStatusRenderer(),
+                FileStatusAnnouncementStateRepository(
+                    PROJECT_ROOT / "data" / "status_announcement_state.json"
+                ),
+                bot_user_id=self.user.id,
+            )
+        )
+        self.admin_status_handler = AdminStatusHandler(
+            AdminStatusProjectionService(
+                public_status_projection,
+                health_registry,
+                character_experience_available=qwen_character_provider is not None,
+                user_help_available=True,
+            ),
+            AdminStatusRenderer(),
+        )
+        self.admin_user_help_handler = AdminUserHelpHandler(
+            UserHelpAnnouncementService(
+                FileUserHelpAnnouncementStateRepository(
+                    PROJECT_ROOT / "data" / "user_help_announcement_state.json"
+                ),
+                bot_user_id=self.user.id,
+            )
+        )
         self.admin_chat_mode_handler = AdminChatModeHandler(
             chat_runtime_mode_service,
             creator_user_id=settings.persona.creator_user_id,
@@ -1259,7 +1244,6 @@ class DiscordBot(discord.Client):
         self.admin_maintenance_handler = AdminMaintenanceHandler(
             maintenance_service,
             creator_user_id=settings.persona.creator_user_id,
-            update_interlock=self.update_maintenance_interlock,
         )
         self.admin_gpt_handler = AdminGPTHandler(
             settings.providers.openai_gpt, settings.gpt_premium
@@ -1342,20 +1326,7 @@ class DiscordBot(discord.Client):
                 await self._lifecycle.mark_stopped()
                 logger.info("Application shutdown completed state=stopped.")
 
-    async def _close_for_graceful_restart(self) -> None:
-        """Close the child with the launcher-reserved restart exit code."""
-        self.process_exit_code = 75
-        await self.close()
-
     async def on_ready(self) -> None:
-        if self.boot_confirmation_service is not None:
-            try:
-                await self.boot_confirmation_service.confirm_ready()
-            except Exception as error:
-                self.process_exit_code = 1
-                logger.error("Boot confirmation failed error_type=%s.", type(error).__name__)
-                await self.close()
-                return
         if self.user is not None:
             if self._health_registry is not None:
                 await self._health_registry.mark_discord_ready(
@@ -1404,9 +1375,23 @@ text_search_trace_group = app_commands.Group(
     description="Inspect expiring text-search diagnostic traces.",
     parent=ami_debug_group,
 )
+status_group = app_commands.Group(
+    name="status",
+    description="Preview public status or view admin-safe runtime status.",
+    parent=ami_debug_group,
+)
 usage_group = app_commands.Group(
     name="usage",
     description="Owner-only usage and provider reports.",
+)
+admin_group = app_commands.Group(
+    name="admin",
+    description="Owner-only administrative help.",
+)
+user_help_group = app_commands.Group(
+    name="user-help",
+    description="Preview or publish the public user-help announcement.",
+    parent=admin_group,
 )
 
 
@@ -1528,33 +1513,57 @@ async def _authorized_maintenance_handler(
     return handler
 
 
-async def _authorized_update_handler(
-    interaction: discord.Interaction, command_name: str, *, require_maintenance: bool
-) -> AdminUpdateHandler | None:
+async def _authorized_public_status_handler(
+    interaction: discord.Interaction, command_name: str
+) -> AdminPublicStatusHandler | None:
+    """Apply the ordinary OWNER+ADMIN_CHANNEL guard before status work."""
     guard = bot.admin_guard
-    handler = bot.admin_update_handler
+    handler = bot.admin_public_status_handler
     if guard is None or handler is None:
-        await send_ephemeral(interaction, "更新功能目前無法使用。")
+        await send_ephemeral(interaction, "Public status service is not ready.")
         return None
-    if not handler.is_configured_creator(str(interaction.user.id)):
-        logger.warning("Update admin command denied command=%s reason=not_configured_creator.", command_name)
-        await send_ephemeral(interaction, "只有設定的 Creator 可以使用此指令。")
+    if not await guard.authorize(interaction, command_name):
         return None
-    if not await guard.authorize_admin_channel(interaction, command_name):
+    if interaction.guild_id is None or interaction.channel_id is None:
+        await send_ephemeral(interaction, "This command must be used in an authorized server channel.")
         return None
-    if require_maintenance:
-        try:
-            handler.ensure_maintenance_active()
-        except MaintenanceModeRequiredError:
-            await send_ephemeral(interaction, "請先啟用維護模式，再上傳或丟棄更新包。")
-            return None
-        except Exception as error:
-            logger.warning(
-                "Update maintenance check failed error_type=%s.",
-                type(error).__name__,
-            )
-            await send_ephemeral(interaction, "更新功能目前無法使用。")
-            return None
+    return handler
+
+
+async def _authorized_admin_status_handler(
+    interaction: discord.Interaction, command_name: str
+) -> AdminStatusHandler | None:
+    """Apply OWNER+ADMIN_CHANNEL authorization before status projection."""
+    guard = bot.admin_guard
+    if guard is None:
+        await send_ephemeral(interaction, "Admin status service is not ready.")
+        return None
+    if not await guard.authorize(interaction, command_name):
+        return None
+    handler = bot.admin_status_handler
+    if handler is None:
+        await send_ephemeral(interaction, "Admin status service is not ready.")
+        return None
+    if interaction.guild_id is None or interaction.channel_id is None:
+        await send_ephemeral(interaction, "This command must be used in an authorized server channel.")
+        return None
+    return handler
+
+
+async def _authorized_user_help_handler(
+    interaction: discord.Interaction, command_name: str
+) -> AdminUserHelpHandler | None:
+    """Apply OWNER+ADMIN_CHANNEL authorization before any user-help work."""
+    guard = bot.admin_guard
+    handler = bot.admin_user_help_handler
+    if guard is None or handler is None:
+        await send_ephemeral(interaction, "User-help announcement service is not ready.")
+        return None
+    if not await guard.authorize(interaction, command_name):
+        return None
+    if interaction.guild_id is None or interaction.channel_id is None:
+        await send_ephemeral(interaction, "This command must be used in an authorized server channel.")
+        return None
     return handler
 
 
@@ -1653,7 +1662,7 @@ async def maintenance_off(interaction: discord.Interaction) -> None:
     if handler is None:
         return
     try:
-        result = await handler.disable_maintenance(str(interaction.user.id))
+        result = handler.disable(str(interaction.user.id))
     except Exception as error:
         logger.warning(
             "Maintenance disable failed error_type=%s.", type(error).__name__
@@ -1677,6 +1686,76 @@ async def maintenance_status(interaction: discord.Interaction) -> None:
         await send_ephemeral(interaction, "維護控制目前無法使用。")
         return
     await send_ephemeral(interaction, _format_maintenance_status(state))
+
+
+@status_group.command(
+    name="admin", description="Show a compact admin-safe runtime status summary."
+)
+async def status_admin(interaction: discord.Interaction) -> None:
+    handler = await _authorized_admin_status_handler(
+        interaction, "ami_debug_status_admin"
+    )
+    if handler is None:
+        return
+    try:
+        rendered = await handler.render()
+    except Exception as error:
+        logger.warning("Admin status failed error_type=%s.", type(error).__name__)
+        await send_ephemeral(interaction, "Admin status is unavailable.")
+        return
+    await send_ephemeral(interaction, rendered)
+
+
+@status_group.command(
+    name="preview", description="Preview the safe public status message."
+)
+async def status_preview(interaction: discord.Interaction) -> None:
+    handler = await _authorized_public_status_handler(
+        interaction, "ami_debug_status_preview"
+    )
+    if handler is None:
+        return
+    try:
+        rendered = await handler.preview()
+    except Exception as error:
+        logger.warning("Public status preview failed error_type=%s.", type(error).__name__)
+        await send_ephemeral(interaction, "Public status preview is unavailable.")
+        return
+    await send_ephemeral(interaction, rendered)
+
+
+@status_group.command(
+    name="publish", description="Create or update the safe public status message."
+)
+async def status_publish(interaction: discord.Interaction) -> None:
+    handler = await _authorized_public_status_handler(
+        interaction, "ami_debug_status_publish"
+    )
+    if handler is None:
+        return
+    channel = interaction.channel
+    if channel is None:
+        await send_ephemeral(interaction, "Public status service is unavailable in this channel.")
+        return
+    try:
+        outcome = await handler.publish(
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            channel=channel,
+        )
+    except Exception as error:
+        logger.warning("Public status publish failed error_type=%s.", type(error).__name__)
+        outcome = StatusPublishOutcome.FAILED
+    messages = {
+        StatusPublishOutcome.CREATED: "Public status message created.",
+        StatusPublishOutcome.UPDATED: "Public status message updated.",
+        StatusPublishOutcome.REPLACED: "Public status message replaced.",
+        StatusPublishOutcome.CROSS_SCOPE: (
+            "Public status is already assigned to a different server channel."
+        ),
+        StatusPublishOutcome.FAILED: "Public status publish could not be completed.",
+    }
+    await send_ephemeral(interaction, messages[outcome])
 
 
 @ami_debug_group.command(
@@ -1793,211 +1872,6 @@ async def chat_mode_status(interaction: discord.Interaction) -> None:
         await send_ephemeral(interaction, "聊天模式控制目前無法讀取。")
         return
     await send_ephemeral(interaction, _format_chat_mode_status(resolution))
-
-
-@ami_debug_group.command(name="update-upload", description="上傳並驗證候選更新包。")
-@app_commands.describe(package="候選更新 ZIP 檔案。")
-async def update_upload(interaction: discord.Interaction, package: discord.Attachment) -> None:
-    handler = await _authorized_update_handler(
-        interaction, "ami_debug_update_upload", require_maintenance=True
-    )
-    if handler is None:
-        return
-    filename = getattr(package, "filename", "")
-    size = getattr(package, "size", None)
-    if not isinstance(filename, str) or not filename.casefold().endswith(".zip"):
-        await send_ephemeral(interaction, "更新包必須是 ZIP 檔案。")
-        return
-    if type(size) is not int or size < 0 or size > handler.max_archive_bytes:
-        await send_ephemeral(interaction, "更新包超過允許大小。")
-        return
-    await interaction.response.defer(ephemeral=True)
-    try:
-        result = await handler.upload(
-            str(interaction.user.id), package, staged_at_utc=datetime.now(timezone.utc)
-        )
-        await interaction.followup.send(format_update_result(result), ephemeral=True)
-    except UpdateAlreadyReadyError:
-        await interaction.followup.send("已有等待套用的更新包，請先套用或丟棄。", ephemeral=True)
-    except UpdateOperationInProgressError:
-        await interaction.followup.send("更新作業正在驗證中。", ephemeral=True)
-    except UpdateError as error:
-        await interaction.followup.send(f"更新包驗證失敗，正式程式未變更。\n錯誤代碼：{error.code.value}", ephemeral=True)
-    except Exception as error:
-        logger.warning("Update upload failed error_type=%s.", type(error).__name__)
-        await interaction.followup.send("更新包驗證失敗，正式程式未變更。", ephemeral=True)
-
-
-@ami_debug_group.command(name="update-status", description="查看候選更新包狀態。")
-async def update_status(interaction: discord.Interaction) -> None:
-    handler = await _authorized_update_handler(
-        interaction, "ami_debug_update_status", require_maintenance=False
-    )
-    if handler is None:
-        return
-    try:
-        stage_status = handler.status(str(interaction.user.id))
-        diagnostic_status = handler.diagnostic_status(str(interaction.user.id), stage_status)
-        application_status = handler.application_status(str(interaction.user.id))
-        await send_ephemeral(
-            interaction,
-            format_update_status_with_diagnostic(stage_status, diagnostic_status)
-            + "\n\n"
-            + format_update_application_status(application_status),
-        )
-    except Exception as error:
-        logger.warning("Update status failed error_type=%s.", type(error).__name__)
-        await send_ephemeral(interaction, "更新狀態目前無法讀取。")
-
-
-@ami_debug_group.command(name="update-diagnostics", description="查看失敗更新的 Creator 診斷附件。")
-async def update_diagnostics(interaction: discord.Interaction) -> None:
-    handler = await _authorized_update_handler(
-        interaction, "ami_debug_update_diagnostics", require_maintenance=False
-    )
-    if handler is None:
-        return
-    try:
-        result = handler.diagnostics(str(interaction.user.id))
-        if result.attachment_bytes is None or result.attachment_filename is None:
-            await send_ephemeral(interaction, result.message)
-            return
-        await interaction.response.send_message(
-            result.message,
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-            file=discord.File(BytesIO(result.attachment_bytes), filename=result.attachment_filename),
-        )
-    except Exception as error:
-        logger.warning("Update diagnostics failed error_type=%s.", type(error).__name__)
-        await send_ephemeral(interaction, "更新診斷目前無法讀取。")
-
-
-@ami_debug_group.command(name="update-discard", description="丟棄候選更新包。")
-async def update_discard(interaction: discord.Interaction) -> None:
-    handler = await _authorized_update_handler(
-        interaction, "ami_debug_update_discard", require_maintenance=True
-    )
-    if handler is None:
-        return
-    try:
-        result = await handler.discard(str(interaction.user.id))
-        await send_ephemeral(
-            interaction,
-            "候選更新包已丟棄，正式程式未變更。" if result.discarded else "目前沒有可丟棄的候選更新包。",
-        )
-    except UpdateOperationInProgressError:
-        await send_ephemeral(interaction, "更新作業正在驗證中。")
-    except Exception as error:
-        logger.warning("Update discard failed error_type=%s.", type(error).__name__)
-        await send_ephemeral(interaction, "候選更新包無法丟棄。")
-
-
-@ami_debug_group.command(name="update-apply", description="套用已驗證的候選更新。")
-async def update_apply(interaction: discord.Interaction) -> None:
-    handler = await _authorized_update_handler(
-        interaction, "ami_debug_update_apply", require_maintenance=True
-    )
-    if handler is None:
-        return
-    await interaction.response.defer(ephemeral=True)
-    try:
-        result = await handler.apply(
-            str(interaction.user.id), applied_at_utc=datetime.now(timezone.utc)
-        )
-        await interaction.followup.send(format_update_application_status(result.journal), ephemeral=True)
-        if bot.restart_coordinator is not None:
-            await bot.restart_coordinator.request_restart(
-                reason=LauncherRestartReason.UPDATE_APPLIED
-            )
-    except UpdateOperationInProgressError:
-        await interaction.followup.send("更新作業正在進行中。", ephemeral=True)
-    except UpdateError as error:
-        code = getattr(error, "application_code", error.code)
-        inspection = None
-        try:
-            inspection = handler.application_status(str(interaction.user.id))
-        except Exception as inspection_error:
-            logger.warning(
-                "Update application status inspection failed error_type=%s.",
-                type(inspection_error).__name__,
-            )
-        durable_status = getattr(getattr(inspection, "journal", inspection), "status", None)
-        if (
-            code is UpdateApplicationFailureCode.JOURNAL_WRITE_FAILED
-            and durable_status is UpdateApplicationStatus.PROMOTING_BACKUP
-        ):
-            message = (
-                "更新檔案已完成套用，但更新狀態尚未完成持久化。\n\n"
-                "請保持維護模式。\n"
-                "重新啟動後系統會嘗試完成更新狀態恢復。"
-            )
-        elif code is UpdateApplicationFailureCode.ROLLBACK_FAILED:
-            message = "更新套用失敗，且回復未完整完成。"
-        elif code is UpdateApplicationFailureCode.LIVE_PROJECT_DRIFT:
-            message = "更新套用前偵測到正式程式已變更。"
-        else:
-            message = "更新套用失敗，正式程式已恢復。"
-        await interaction.followup.send(message, ephemeral=True)
-    except Exception as error:
-        logger.warning("Update apply failed error_type=%s.", type(error).__name__)
-        await interaction.followup.send("更新套用失敗。", ephemeral=True)
-
-
-@ami_debug_group.command(name="update-rollback", description="回復上一個已套用的版本。")
-async def update_rollback(interaction: discord.Interaction) -> None:
-    handler = await _authorized_update_handler(
-        interaction, "ami_debug_update_rollback", require_maintenance=True
-    )
-    if handler is None:
-        return
-    await interaction.response.defer(ephemeral=True)
-    try:
-        result = await handler.rollback(
-            str(interaction.user.id), rolled_back_at_utc=datetime.now(timezone.utc)
-        )
-        await interaction.followup.send(format_update_application_status(result.journal), ephemeral=True)
-        if bot.restart_coordinator is not None:
-            await bot.restart_coordinator.request_restart(
-                reason=LauncherRestartReason.UPDATE_ROLLED_BACK
-            )
-    except UpdateOperationInProgressError:
-        await interaction.followup.send("更新作業正在進行中。", ephemeral=True)
-    except UpdateError as error:
-        await interaction.followup.send("更新回復失敗。", ephemeral=True)
-    except Exception as error:
-        logger.warning("Update rollback failed error_type=%s.", type(error).__name__)
-        await interaction.followup.send("更新回復失敗。", ephemeral=True)
-
-
-@ami_debug_group.command(name="update-finalize", description="確認人工驗收通過並退休回復窗口。")
-async def update_finalize(interaction: discord.Interaction) -> None:
-    handler = await _authorized_update_handler(
-        interaction, "ami_debug_update_finalize", require_maintenance=True
-    )
-    if handler is None:
-        return
-    await interaction.response.defer(ephemeral=True)
-    try:
-        result = await handler.finalize(
-            str(interaction.user.id), finalized_at_utc=datetime.now(timezone.utc)
-        )
-        cleanup = (
-            "候選與備份清理完成。"
-            if result.candidate_cleanup_succeeded and result.backup_cleanup_succeeded
-            else "回復授權已退休；殘留檔案將保持非授權並由後續安全清理處理。"
-        )
-        await interaction.followup.send(
-            format_update_application_status(result.journal) + "\n" + cleanup,
-            ephemeral=True,
-        )
-    except UpdateOperationInProgressError:
-        await interaction.followup.send("更新操作正在進行中。", ephemeral=True)
-    except UpdateError:
-        await interaction.followup.send("更新確認失敗。", ephemeral=True)
-    except Exception as error:
-        logger.warning("Update finalize failed error_type=%s.", type(error).__name__)
-        await interaction.followup.send("更新確認失敗。", ephemeral=True)
 
 
 def _format_resonance_show(inspection, *, target_mention: str) -> str:
@@ -2623,8 +2497,87 @@ async def text_search_trace_search(interaction: discord.Interaction, text: str) 
     )
 
 
+@admin_group.command(name="help", description="顯示管理指令說明。")
+@app_commands.describe(
+    category="Optional command category.",
+    command="Optional exact slash command path.",
+)
+@app_commands.choices(
+    category=[
+        app_commands.Choice(name=CATEGORY_LABELS[category], value=category.value)
+        for category in CATEGORY_ORDER
+    ]
+)
+async def admin_help(
+    interaction: discord.Interaction,
+    category: str | None = None,
+    command: str | None = None,
+) -> None:
+    """Render access-controlled documentation without touching runtime state."""
+    guard = bot.admin_guard
+    if guard is None:
+        await send_ephemeral(interaction, "管理操作目前無法使用。")
+        return
+    if not await guard.authorize(interaction, "admin_help"):
+        return
+    for message in render_admin_help_messages(
+        category_value=category,
+        command_value=command,
+    ):
+        await send_ephemeral(interaction, message)
+
+
+@user_help_group.command(
+    name="preview", description="Preview the public User Features & Commands message."
+)
+async def user_help_preview(interaction: discord.Interaction) -> None:
+    handler = await _authorized_user_help_handler(interaction, "admin_user_help_preview")
+    if handler is None:
+        return
+    try:
+        rendered = await handler.preview()
+    except Exception as error:
+        logger.warning("User-help preview failed error_type=%s.", type(error).__name__)
+        await send_ephemeral(interaction, "User-help preview is unavailable.")
+        return
+    await send_ephemeral(interaction, rendered)
+
+
+@user_help_group.command(
+    name="publish", description="Create or update the public User Features & Commands message."
+)
+async def user_help_publish(interaction: discord.Interaction) -> None:
+    handler = await _authorized_user_help_handler(interaction, "admin_user_help_publish")
+    if handler is None:
+        return
+    channel = interaction.channel
+    if channel is None:
+        await send_ephemeral(interaction, "User-help announcement service is unavailable in this channel.")
+        return
+    try:
+        outcome = await handler.publish(
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            channel=channel,
+        )
+    except Exception as error:
+        logger.warning("User-help publish failed error_type=%s.", type(error).__name__)
+        outcome = UserHelpPublishOutcome.FAILED
+    messages = {
+        UserHelpPublishOutcome.CREATED: "User-help announcement created.",
+        UserHelpPublishOutcome.UPDATED: "User-help announcement updated.",
+        UserHelpPublishOutcome.REPLACED: "User-help announcement replaced.",
+        UserHelpPublishOutcome.CROSS_SCOPE: (
+            "User-help announcement is already assigned to a different server channel."
+        ),
+        UserHelpPublishOutcome.FAILED: "User-help announcement publish could not be completed.",
+    }
+    await send_ephemeral(interaction, messages[outcome])
+
+
 bot.tree.add_command(ami_debug_group)
 bot.tree.add_command(usage_group)
+bot.tree.add_command(admin_group)
 
 
 async def _authorized_usage_report(
@@ -2795,14 +2748,30 @@ async def usage_group_limits(interaction: discord.Interaction) -> None:
     )
 
 
+@bot.tree.command(name="help", description="顯示 AMaS 使用說明。")
+@app_commands.describe(topic="Optional user-help topic.")
+@app_commands.choices(
+    topic=[
+        app_commands.Choice(name=USER_HELP_TOPIC_LABELS[item], value=item.value)
+        for item in USER_HELP_TOPIC_ORDER
+    ]
+)
+async def user_help(
+    interaction: discord.Interaction, topic: str | None = None
+) -> None:
+    """Render public-safe user help without state changes or public delivery."""
+    for message in render_user_help_messages(topic_value=topic):
+        await send_ephemeral(interaction, message)
+
+
 @bot.tree.command(name="ping", description="Check the bot latency.")
 async def ping(interaction: discord.Interaction) -> None:
     latency_ms = round(bot.latency * 1000)
     await interaction.response.send_message(f"Pong! {latency_ms}ms")
 
 
-@bot.tree.command(name="ask", description="Ask DeepSeek a question.")
-@app_commands.describe(message="The message to send to DeepSeek.")
+@bot.tree.command(name="ask", description="Send a routed admin chat request to AMaS.")
+@app_commands.describe(message="The message to send to AMaS.")
 async def ask(interaction: discord.Interaction, message: str) -> None:
     chat_handler = bot.chat_handler
     guard = bot.admin_guard
@@ -4098,7 +4067,7 @@ async def run_bot() -> int:
     except asyncio.CancelledError:
         await bot.close()
         raise
-    return bot.process_exit_code
+    return 0
 
 
 def main() -> int:
